@@ -1,0 +1,7 @@
+{
+  "source": "pysnmp/mibs",
+  "release": "v2.15.0",
+  "date": "2026-09-18",
+  "url": "https://github.com/pysnmp/mibs/releases/download/v2.15.0/mibs-asn1.zip",
+  "sha256": "ab14687592dc2d22fc7a0c008684ce55e8b915281029c5bbdd8cf2b56f68c586"
+}

@@ -1,0 +1,10 @@
+# Built packages (build_mkp.py / deploy.sh)
+*.mkp
+__pycache__/
+*.pyc
+
+# MIB tables (tools/gen_mib_tables.py, generated from tools/mibs.lock)
+web/htdocs/custom_snmp_monitor/mibs/
+
+# pytest for Checkmk builds without it (deploy.sh)
+.test-deps/

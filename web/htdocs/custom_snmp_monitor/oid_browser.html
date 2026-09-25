@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OID browser</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --border: #d9dde3;
+    --text: #1d2330;
+    --muted: #5d6675;
+    --accent: #13a07f;
+    --accent-text: #ffffff;
+    --row-hover: #eef6f3;
+    --error: #b42318;
+    --badge-number: #dbeafe;
+    --badge-text: #fef3c7;
+    --badge-hex: #ede9fe;
+    --badge-counter: #dcfce7;
+  }
+  /* Dark tokens: from the OS setting, or from the Checkmk theme when embedded (data-theme). */
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #1b1f27;
+      --surface: #232833;
+      --border: #3a4150;
+      --text: #e6e9ef;
+      --muted: #9aa3b2;
+      --accent: #2fbf9b;
+      --accent-text: #0f1a16;
+      --row-hover: #2a3340;
+      --error: #f97066;
+      --badge-number: #1e3a5f;
+      --badge-text: #4a3a12;
+      --badge-hex: #3b2f5c;
+      --badge-counter: #14432a;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #1b1f27;
+    --surface: #232833;
+    --border: #3a4150;
+    --text: #e6e9ef;
+    --muted: #9aa3b2;
+    --accent: #2fbf9b;
+    --accent-text: #0f1a16;
+    --row-hover: #2a3340;
+    --error: #f97066;
+    --badge-number: #1e3a5f;
+    --badge-text: #4a3a12;
+    --badge-hex: #3b2f5c;
+    --badge-counter: #14432a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.lead { margin: 0 0 16px; color: var(--muted); }
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .source { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: end; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  label { font-weight: 600; font-size: 13px; }
+  input[type=text], input[type=search] {
+    font: inherit;
+    color: inherit;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    min-width: 0;
+  }
+  input[type=text] { width: 320px; max-width: 100%; }
+  button, .file-button {
+    font: inherit;
+    font-weight: 600;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: var(--accent-text);
+    padding: 6px 14px;
+    cursor: pointer;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  button.secondary, .file-button {
+    background: transparent;
+    color: var(--accent);
+  }
+  .file-button input { display: none; }
+  .or { color: var(--muted); padding-bottom: 7px; }
+  #status { margin-top: 12px; min-height: 1.45em; color: var(--muted); white-space: pre-wrap; }
+  #status.error { color: var(--error); }
+  #status a { color: var(--accent); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 12px; }
+  .toolbar input[type=search] { flex: 1 1 280px; }
+  #summary { color: var(--muted); }
+  .rows { font-size: 13px; }
+  .row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 12px;
+    padding: 5px 8px;
+    border-radius: 4px;
+    align-items: start;
+  }
+  .row:hover { background: var(--row-hover); }
+  .row .main { min-width: 0; overflow-wrap: anywhere; }
+  .node { cursor: pointer; user-select: none; }
+  .twisty { display: inline-block; width: 1em; color: var(--muted); }
+  code, .oid { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .name { font-weight: 600; }
+  .count { color: var(--muted); }
+  .oid { color: var(--muted); }
+  .value { display: block; margin-top: 2px; white-space: pre-wrap; }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 0 6px;
+    border-radius: 9px;
+    margin-left: 6px;
+    vertical-align: 1px;
+  }
+  .badge.gauge { background: var(--badge-number); }
+  .badge.counter { background: var(--badge-counter); }
+  .badge.text { background: var(--badge-text); }
+  .badge.hex { background: var(--badge-hex); }
+  .combo { position: relative; display: flex; max-width: 100%; }
+  .combo input[type=text] { border-radius: 6px 0 0 6px; padding-right: 6px; }
+  .combo .combo-toggle {
+    border: 1px solid var(--border);
+    border-left: 0;
+    border-radius: 0 6px 6px 0;
+    background: var(--bg);
+    color: var(--muted);
+    padding: 0 10px;
+  }
+  #host-list {
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 0;
+    z-index: 10;
+    width: max(100%, 320px);
+    max-width: calc(100vw - 32px);
+    max-height: 240px;
+    overflow-y: auto;
+    margin: 0;
+    padding: 4px;
+    list-style: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, .18);
+  }
+  #host-list [role=option] { padding: 4px 8px; border-radius: 4px; cursor: pointer; overflow-wrap: anywhere; }
+  #host-list [role=option]:hover, #host-list [aria-selected=true] { background: var(--row-hover); }
+  #host-list .badge { background: var(--badge-text); }
+  .host-name { font-weight: 600; }
+  .host-detail { display: block; color: var(--muted); font-size: 12px; }
+  .row button.info {
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    margin: 0 6px 0 0;
+    border-radius: 50%;
+    border: 1px solid var(--muted);
+    background: transparent;
+    color: var(--muted);
+    font: italic 700 11px/14px Georgia, "Times New Roman", serif;
+    vertical-align: 1px;
+  }
+  .row button.info:hover, .row button.info:focus-visible { border-color: var(--accent); color: var(--accent); }
+  #description-dialog {
+    width: min(560px, calc(100vw - 32px));
+    max-height: calc(100vh - 32px);
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .3);
+  }
+  #description-dialog::backdrop { background: rgba(0, 0, 0, .35); }
+  #description-dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 34px); }
+  .dialog-header { display: flex; align-items: start; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  .dialog-header div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .dialog-header h2 { font-size: 15px; margin: 0; }
+  #description-text { margin: 0; padding: 12px 16px 16px; overflow-y: auto; white-space: pre-wrap; }
+  .mib-source { margin: 12px 0 0; color: var(--muted); font-size: 12px; }
+  .actions { display: flex; gap: 6px; }
+  .row button { padding: 2px 10px; font-size: 12px; }
+  .children { margin-left: 18px; border-left: 1px solid var(--border); padding-left: 4px; }
+  .more { color: var(--muted); padding: 8px; }
+  [hidden] { display: none !important; }
+  /* Embedded in the rule form (?embedded=1): no page header, tighter spacing. */
+  .embedded main { padding: 8px; max-width: none; }
+  .embedded h1, .embedded p.lead { display: none; }
+  .embedded .panel { padding: 12px; margin-bottom: 8px; }
+  .embedded-hint { display: none; margin: 0 0 8px; color: var(--muted); }
+  .embedded .source { gap: 8px 12px; }
+  .embedded input[type=text] { width: 200px; }
+  .embedded #status { margin-top: 8px; }
+  .embedded .embedded-hint { display: block; }
+</style>
+</head>
+<body>
+<main>
+  <h1>OID browser</h1>
+  <p class="lead">
+    Find the OIDs to use in the <b>Custom SNMP monitor</b> rule. Walk a host with its
+    Checkmk SNMP settings, or open a walk file, then search and copy an OID into the rule.
+  </p>
+
+  <p class="embedded-hint">Walk a host, then click <b>Select</b> next to an OID: it becomes this
+    metric's OID and sets its value type (and its name, if empty).</p>
+
+  <section class="panel" aria-label="Walk source">
+    <div class="source">
+      <form class="field" id="walk-form">
+        <label for="host">Host</label>
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <div class="combo">
+            <input type="text" id="host" role="combobox" aria-autocomplete="list" aria-expanded="false"
+                   aria-controls="host-list" autocomplete="off" spellcheck="false" required>
+            <button type="button" id="host-toggle" class="combo-toggle" tabindex="-1" aria-label="Show hosts">▾</button>
+            <ul id="host-list" role="listbox" aria-label="Hosts" hidden></ul>
+          </div>
+          <button type="submit" id="walk-button">Walk host</button>
+          <button type="button" class="secondary" id="cancel-button" hidden>Stop waiting</button>
+        </div>
+      </form>
+      <span class="or">or</span>
+      <label class="file-button">
+        Open walk file
+        <input type="file" id="file" accept=".txt,.walk,text/plain">
+      </label>
+    </div>
+    <div id="status" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="panel" id="browser" hidden aria-label="Walk">
+    <div class="toolbar">
+      <input type="search" id="search" placeholder="Search OID, name or value, e.g. ifInOctets or cpu" aria-label="Search">
+      <span id="summary"></span>
+    </div>
+    <div class="rows" id="rows"></div>
+    <p class="mib-source" id="mib-source"></p>
+  </section>
+</main>
+<dialog id="description-dialog" aria-labelledby="description-title">
+  <form method="dialog">
+    <div class="dialog-header">
+      <div>
+        <h2 id="description-title"></h2>
+        <span class="oid" id="description-oid"></span>
+      </div>
+      <button type="submit" class="secondary" aria-label="Close">Close</button>
+    </div>
+    <p id="description-text"></p>
+  </form>
+</dialog>
+<!-- Checkmk serves .js files as "immutable" for a month: the version (stamped in by
+     build_mkp.py) makes browsers load the new scripts after an update of the package. -->
+<script src="oid_browser.js?v=@CSM_VERSION@"></script>
+</body>
+</html>

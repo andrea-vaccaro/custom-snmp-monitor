@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Special agent for the "Custom SNMP monitor" rule.
+
+Reads the service and metric definitions of one host as JSON from stdin, fetches all
+their OIDs with ``snmpget`` and prints them as the ``custom_snmp_monitor`` agent section:
+one JSON line per service, carrying the metric definitions and the raw values. The
+check plugin evaluates them. Credentials are handed to net-snmp via a temporary
+``snmp.conf`` so they never show up in the process list.
+
+Input (stdin):
+    {"services": [{"service_name": "...", "metrics": [{"name": "...", "oid": "...", ...}]}]}
+
+Output:
+    <<<custom_snmp_monitor:sep(0)>>>
+    {"service_name": "...", "metrics": [{"name": "...", "oid": "...", ..., "value": "42"}]}
+"""
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
+
+try:
+    from cmk.password_store.v1 import parser_add_secret_option, resolve_secret_option
+except ImportError:  # Checkmk 2.5
+    from cmk.password_store.v1_unstable import parser_add_secret_option, resolve_secret_option
+
+SECTION_NAME = "custom_snmp_monitor"
+# Keep each request small enough for devices with a limited PDU size.
+MAX_OIDS_PER_REQUEST = 32
+
+_RESPONSE_LINE = re.compile(r"^(\.[0-9.]+) = (.*)$")
+_NO_VALUE_PREFIXES = ("No Such Object", "No Such Instance", "No more variables")
+
+
+def _conf_quote(value: str) -> str:
+    """Quote a value for net-snmp's config parser (copy_nword)."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def build_snmp_conf(args: argparse.Namespace) -> str:
+    lines = [f"defVersion {args.snmp_version}"]
+    if args.snmp_version in ("1", "2c"):
+        community = resolve_secret_option(args, "community").reveal()
+        lines.append(f"defCommunity {_conf_quote(community)}")
+        return "\n".join(lines) + "\n"
+
+    lines += [
+        f"defSecurityName {_conf_quote(args.security_name)}",
+        f"defSecurityLevel {args.security_level}",
+    ]
+    if args.context:
+        lines.append(f"defContext {_conf_quote(args.context)}")
+    if args.security_level in ("authNoPriv", "authPriv"):
+        auth = resolve_secret_option(args, "auth-password").reveal()
+        lines += [f"defAuthType {args.auth_protocol}", f"defAuthPassphrase {_conf_quote(auth)}"]
+    if args.security_level == "authPriv":
+        priv = resolve_secret_option(args, "priv-password").reveal()
+        lines += [f"defPrivType {args.priv_protocol}", f"defPrivPassphrase {_conf_quote(priv)}"]
+    return "\n".join(lines) + "\n"
+
+
+def snmp_target(address: str, port: int) -> str:
+    try:
+        if ipaddress.ip_address(address).version == 6:
+            return f"udp6:[{address}]:{port}"
+    except ValueError:
+        pass  # a DNS name
+    return f"udp:{address}:{port}"
+
+
+def snmp_get(args: argparse.Namespace, oids: Sequence[str]) -> dict[str, str]:
+    """Fetch the given OIDs, return the raw values of those that exist on the device.
+
+    An OID that does not exist is retried once with ".0" appended, so that entering
+    the object OID of a scalar (e.g. sysDescr, .1.3.6.1.2.1.1.1) instead of its
+    instance (.1.3.6.1.2.1.1.1.0) works as well. The value is reported under the
+    OID that was requested.
+    """
+    with tempfile.TemporaryDirectory(prefix="custom_snmp_monitor_") as conf_dir:
+        conf_file = Path(conf_dir, "snmp.conf")
+        conf_file.touch(mode=0o600)
+        conf_file.write_text(build_snmp_conf(args))
+        env = {
+            **os.environ,
+            "SNMPCONFPATH": conf_dir,  # read only our file, not ~/.snmp or /etc/snmp
+            "MIBS": "",
+        }
+        values = _run_snmpget(args, env, oids)
+        if missing := [oid for oid in oids if oid not in values]:
+            scalar_values = _run_snmpget(args, env, [f"{oid}.0" for oid in missing])
+            values.update(
+                {oid: scalar_values[f"{oid}.0"] for oid in missing if f"{oid}.0" in scalar_values}
+            )
+    return values
+
+
+def _run_snmpget(
+    args: argparse.Namespace, env: Mapping[str, str], oids: Sequence[str]
+) -> dict[str, str]:
+    command = [
+        "snmpget",
+        "-m", "",
+        "-M", "",
+        "-On",  # numeric OIDs
+        "-OQ",  # "oid = value", without type
+        "-Oe",  # enums as numbers
+        "-Ot",  # timeticks as raw number
+        "-OU",  # no units
+        "-t", str(args.timeout),
+        "-r", str(args.retries),
+        snmp_target(args.address, args.port),
+        *oids,
+    ]  # fmt: skip
+    completed = subprocess.run(
+        command,
+        env=env,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=args.timeout * (args.retries + 1) * max(1, len(oids)) + 10,
+        check=False,
+    )
+    values = parse_snmpget_output(completed.stdout)
+    output = (completed.stderr or completed.stdout).strip()
+    # With SNMP v1 a request for only non-existing OIDs fails with "noSuchName":
+    # that is a missing value, not a failed request.
+    if completed.returncode != 0 and not values and "noSuchName" not in output:
+        raise RuntimeError(
+            output.splitlines()[0] if output else f"snmpget exited with code {completed.returncode}"
+        )
+    return values
+
+
+def parse_snmpget_output(output: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    current: str | None = None
+    for line in output.splitlines():
+        if match := _RESPONSE_LINE.match(line):
+            oid, value = match.groups()
+            current = None if value.startswith(_NO_VALUE_PREFIXES) else oid
+            if current is not None:
+                values[current] = value
+        elif current is not None:  # continuation of a multi-line string value
+            values[current] += "\n" + line
+    return {oid: _unquote(value.strip()) for oid, value in values.items()}
+
+
+def _unquote(value: str) -> str:
+    """Remove the quotes net-snmp puts around string values."""
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return value
+
+
+def _chunks(items: Sequence[str], size: int) -> Iterator[Sequence[str]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def normalize_oid(oid: str) -> str:
+    return "." + oid.strip().lstrip(".")
+
+
+def build_section(config: Mapping[str, object], values: Mapping[str, str]) -> list[str]:
+    lines = [f"<<<{SECTION_NAME}:sep(0)>>>"]
+    for service in config["services"]:  # type: ignore[attr-defined]
+        metrics = [
+            {**metric, "oid": (oid := normalize_oid(metric["oid"])), "value": values.get(oid)}
+            for metric in service["metrics"]
+        ]
+        lines.append(json.dumps({"service_name": service["service_name"], "metrics": metrics}))
+    return lines
+
+
+def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--address", required=True, help="Address of the SNMP device")
+    parser.add_argument("--port", type=int, default=161)
+    parser.add_argument("--timeout", type=float, default=5.0, help="Timeout per request (s)")
+    parser.add_argument("--retries", type=int, default=1)
+    parser.add_argument("--snmp-version", choices=["1", "2c", "3"], default="2c")
+    parser_add_secret_option(parser, long="--community", help="SNMP community", required=False)
+    parser.add_argument("--security-name")
+    parser.add_argument(
+        "--security-level", choices=["noAuthNoPriv", "authNoPriv", "authPriv"], default="authPriv"
+    )
+    parser.add_argument("--context")
+    parser.add_argument("--auth-protocol", default="SHA-256")
+    parser_add_secret_option(
+        parser, long="--auth-password", help="SNMPv3 authentication password", required=False
+    )
+    parser.add_argument("--priv-protocol", default="AES")
+    parser_add_secret_option(
+        parser, long="--priv-password", help="SNMPv3 privacy pass phrase", required=False
+    )
+    parser.add_argument("--debug", action="store_true", help="Show tracebacks on errors")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_arguments(sys.argv[1:] if argv is None else argv)
+    try:
+        config = json.loads(sys.stdin.read())
+        oids = sorted(
+            {normalize_oid(m["oid"]) for s in config["services"] for m in s["metrics"]}
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        sys.stderr.write(f"Invalid configuration on stdin: {exc}\n")
+        return 2
+
+    values: dict[str, str] = {}
+    try:
+        for chunk in _chunks(oids, MAX_OIDS_PER_REQUEST):
+            values.update(snmp_get(args, chunk))
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(f"SNMP request to {args.address} timed out\n")
+        return 2
+    except Exception as exc:  # noqa: BLE001 - reported as the error of the Check_MK service
+        if args.debug:
+            raise
+        sys.stderr.write(f"SNMP request to {args.address} failed: {exc}\n")
+        return 2
+
+    sys.stdout.write("\n".join(build_section(config, values)) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
