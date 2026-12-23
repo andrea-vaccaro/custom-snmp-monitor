@@ -236,3 +236,11 @@ you can use the same way: `PYTHONPATH=.test-deps/py3.13 LD_LIBRARY_PATH=...`.
 ```sh
 node --test "tests/js/*.mjs"
 ```
+
+## License
+
+Copyright (C) 2026 Andrea Vaccaro
+
+This program is free software; you can redistribute it and/or modify it under the terms of the
+GNU General Public License version 2, as published by the Free Software Foundation. See
+[LICENSE](LICENSE) for the full text.
